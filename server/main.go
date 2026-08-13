@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"database/sql"
 	"encoding/hex"
@@ -10,15 +11,20 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	_ "github.com/lib/pq"
 )
 
-const StorageDir = "./server_data"
-
-var db *sql.DB
+var (
+	db         *sql.DB
+	s3Client   *s3.Client
+	bucketName string
+)
 
 type RegisterRequest struct {
 	Username      string `json:"username"`
@@ -42,7 +48,6 @@ func main() {
 	if dbURL == "" {
 		log.Fatal("DATABASE_URL environment variable is not set.")
 	}
-
 	var err error
 	db, err = sql.Open("postgres", dbURL)
 	if err != nil {
@@ -51,26 +56,53 @@ func main() {
 	if err := db.Ping(); err != nil {
 		log.Fatal("Failed to ping database:", err)
 	}
-	fmt.Println("[+] Connected to PostgreSQL Database")
+	fmt.Println("[+] Connected to PostgreSQL")
 
-	if err := os.MkdirAll(StorageDir, 0755); err != nil {
-		log.Fatal("Failed to create storage directory:", err)
-	}
+	initR2()
+	fmt.Println("[+] Connected to Cloudflare R2 Storage")
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /register", handleRegister)
 	mux.HandleFunc("GET /keys/{username}", handleGetKeys)
 	mux.HandleFunc("POST /upload/{fileID}", handleUpload)
 	mux.HandleFunc("GET /download/{fileID}", handleDownload)
-	mux.HandleFunc("GET /inbox", handleInbox) // NEW: Pending Inbox
+	mux.HandleFunc("GET /inbox", handleInbox)
 
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
 	}
 
-	fmt.Printf("[+] VaultMesh Relay Server listening on port %s\n", port)
+	fmt.Printf("[+] VaultMesh Cloud Relay listening on port %s\n", port)
 	log.Fatal(http.ListenAndServe(":"+port, mux))
+}
+
+func initR2() {
+	accountID := os.Getenv("R2_ACCOUNT_ID")
+	accessKey := os.Getenv("R2_ACCESS_KEY_ID")
+	secretKey := os.Getenv("R2_SECRET_ACCESS_KEY")
+	bucketName = os.Getenv("R2_BUCKET_NAME")
+
+	if accountID == "" || accessKey == "" || secretKey == "" || bucketName == "" {
+		log.Fatal("Missing Cloudflare R2 environment variables")
+	}
+
+	r2Resolver := aws.EndpointResolverWithOptionsFunc(func(service, region string, options ...interface{}) (aws.Endpoint, error) {
+		return aws.Endpoint{
+			URL: fmt.Sprintf("https://%s.r2.cloudflarestorage.com", accountID),
+		}, nil
+	})
+
+	cfg, err := config.LoadDefaultConfig(context.TODO(),
+		config.WithEndpointResolverWithOptions(r2Resolver),
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKey, secretKey, "")),
+		config.WithRegion("auto"),
+	)
+	if err != nil {
+		log.Fatal("Failed to load R2 config:", err)
+	}
+
+	s3Client = s3.NewFromConfig(cfg)
 }
 
 func authenticateRequest(r *http.Request, action string) (string, []byte, error) {
@@ -96,7 +128,6 @@ func authenticateRequest(r *http.Request, action string) (string, []byte, error)
 	}
 
 	msg := fmt.Sprintf("%s:%s:%s", action, username, timestamp)
-
 	signature, err := hex.DecodeString(signatureHex)
 	if err != nil || len(signature) != ed25519.SignatureSize {
 		return "", nil, fmt.Errorf("invalid signature format")
@@ -138,14 +169,11 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to save keys", http.StatusInternalServerError)
 		return
 	}
-
-	fmt.Printf("[+] Registered new user: %s\n", req.Username)
 	w.WriteHeader(http.StatusCreated)
 }
 
 func handleGetKeys(w http.ResponseWriter, r *http.Request) {
 	username := r.PathValue("username")
-
 	var resp KeyResponse
 	err := db.QueryRow(`
 		SELECT p.sign_pub_key, p.encrypt_pub_key 
@@ -158,11 +186,7 @@ func handleGetKeys(w http.ResponseWriter, r *http.Request) {
 	if err == sql.ErrNoRows {
 		http.Error(w, "User not found", http.StatusNotFound)
 		return
-	} else if err != nil {
-		http.Error(w, "Database error", http.StatusInternalServerError)
-		return
 	}
-
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
 }
@@ -170,6 +194,8 @@ func handleGetKeys(w http.ResponseWriter, r *http.Request) {
 func handleUpload(w http.ResponseWriter, r *http.Request) {
 	fileID := r.PathValue("fileID")
 	recipientName := r.URL.Query().Get("recipient")
+	ctx := r.Context()
+
 	senderID, _, err := authenticateRequest(r, "upload:"+fileID)
 	if err != nil {
 		http.Error(w, "Unauthorized: "+err.Error(), http.StatusUnauthorized)
@@ -183,21 +209,19 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filePath := filepath.Join(StorageDir, fileID+".vault")
-	outFile, err := os.Create(filePath)
+	objectKey := fileID + ".vault"
+	_, err = s3Client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(bucketName),
+		Key:    aws.String(objectKey),
+		Body:   r.Body,
+	})
 	if err != nil {
-		http.Error(w, "Server error", http.StatusInternalServerError)
-		return
-	}
-	defer outFile.Close()
-
-	writtenBytes, err := io.Copy(outFile, r.Body)
-	if err != nil {
-		http.Error(w, "Upload failed", http.StatusInternalServerError)
+		fmt.Println("R2 Upload Error:", err)
+		http.Error(w, "Cloud storage upload failed", http.StatusInternalServerError)
 		return
 	}
 
-	_, err = db.Exec("INSERT INTO files (id, sender_id, file_size_bytes) VALUES ($1, $2, $3)", fileID, senderID, writtenBytes)
+	_, err = db.Exec("INSERT INTO files (id, sender_id, file_size_bytes) VALUES ($1, $2, $3)", fileID, senderID, r.ContentLength)
 	if err != nil {
 		http.Error(w, "Failed to register file in database", http.StatusInternalServerError)
 		return
@@ -209,7 +233,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fmt.Printf("[+] Authenticated Upload: %s sent %s to %s\n", senderID, fileID, recipientName)
+	fmt.Printf("[+] Streamed upload to R2: %s sent %s to %s\n", senderID, fileID, recipientName)
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -246,6 +270,7 @@ func handleInbox(w http.ResponseWriter, r *http.Request) {
 
 func handleDownload(w http.ResponseWriter, r *http.Request) {
 	fileID := r.PathValue("fileID")
+	ctx := r.Context()
 
 	userID, _, err := authenticateRequest(r, "download:"+fileID)
 	if err != nil {
@@ -256,24 +281,32 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 	var count int
 	err = db.QueryRow("SELECT COUNT(*) FROM file_recipients WHERE file_id = $1 AND recipient_id = $2", fileID, userID).Scan(&count)
 	if err != nil || count == 0 {
-		http.Error(w, "Access Denied: You are not the authorized recipient", http.StatusForbidden)
+		http.Error(w, "Access Denied", http.StatusForbidden)
 		return
 	}
 
-	filePath := filepath.Join(StorageDir, fileID+".vault")
-	file, err := os.Open(filePath)
+	objectKey := fileID + ".vault"
+
+	out, err := s3Client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(bucketName),
+		Key:    aws.String(objectKey),
+	})
 	if err != nil {
-		http.Error(w, "File not found", http.StatusNotFound)
+		http.Error(w, "File not found in cloud storage", http.StatusNotFound)
 		return
 	}
+	defer out.Body.Close()
 
 	defer func() {
-		os.Remove(filePath)
+		s3Client.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(objectKey),
+		})
 		db.Exec("DELETE FROM files WHERE id = $1", fileID)
-		fmt.Printf("[+] Burned file and metadata for: %s\n", fileID)
+		fmt.Printf("[+] Burned cloud object and metadata for: %s\n", fileID)
 	}()
-	defer file.Close()
 
 	w.Header().Set("Content-Type", "application/octet-stream")
-	io.Copy(w, file)
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", *out.ContentLength))
+	io.Copy(w, out.Body)
 }
