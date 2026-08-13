@@ -50,7 +50,7 @@ The VaultMesh protocol strictly isolates cryptographic operations from network t
 ### Security Guarantees
 * **Untrusted Server Mitigation:** The relay server only stores public keys and AEAD ciphertexts. A full compromise of the server yields no plaintext data and no private key material.
 * **Forward Secrecy:** Ephemeral nonces and salt structures ensure that individual payloads remain secure even if long-term statistical analysis is attempted.
-* **Memory Exhaustion Resistance:** Encryption and network transit are implemented via fixed-size `io.Reader` and `io.Writer` stream buffers, ensuring stable memory consumption (O(1)) regardless of file size (O(n)).
+* **Memory Exhaustion Resistance:** Encryption and network transit are implemented via fixed-size `io.Reader` and `io.Writer` stream buffers, ensuring stable memory consumption $O(1)$ regardless of file size $O(n)$.
 
 ## Security Guarantee Matrix
 
