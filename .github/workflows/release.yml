@@ -1,0 +1,75 @@
+name: Release VaultMesh Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build and Release
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            artifact_name: vaultmesh-linux-amd64
+            asset_name: vaultmesh-linux-amd64.tar.gz
+          - goos: linux
+            goarch: arm64
+            artifact_name: vaultmesh-linux-arm64
+            asset_name: vaultmesh-linux-arm64.tar.gz
+          - goos: darwin
+            goarch: amd64
+            artifact_name: vaultmesh-darwin-amd64
+            asset_name: vaultmesh-darwin-amd64.tar.gz
+          - goos: darwin
+            goarch: arm64
+            artifact_name: vaultmesh-darwin-arm64
+            asset_name: vaultmesh-darwin-arm64.tar.gz
+          - goos: windows
+            goarch: amd64
+            artifact_name: vaultmesh-windows-amd64.exe
+            asset_name: vaultmesh-windows-amd64.zip
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: cmd/vaultmesh/go.sum
+
+      - name: Build Binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: 0
+        run: |
+          cd cmd/vaultmesh
+          go build -ldflags="-s -w" -o ../../${{ matrix.artifact_name }} .
+
+      - name: Compress Binaries (Unix)
+        if: matrix.goos != 'windows'
+        run: |
+          tar -czvf ${{ matrix.asset_name }} ${{ matrix.artifact_name }}
+
+      - name: Compress Binaries (Windows)
+        if: matrix.goos == 'windows'
+        run: |
+          zip ${{ matrix.asset_name }} ${{ matrix.artifact_name }}
+
+      - name: Upload Release Asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.asset_name }}
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
