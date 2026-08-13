@@ -20,7 +20,13 @@ import (
 	"golang.org/x/term"
 )
 
-const ServerURL = "https://vaultmesh-server-production.up.railway.app"
+var ServerURL = "https://vaultmesh-server-production.up.railway.app"
+
+func init() {
+	if customURL := os.Getenv("VAULTMESH_SERVER"); customURL != "" {
+		ServerURL = customURL
+	}
+}
 
 const (
 	ColorReset  = "\033[0m"
